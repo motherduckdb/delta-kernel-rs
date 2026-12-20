@@ -827,6 +827,9 @@ pub struct FfiEngineBuilder {
     allocate_fn: AllocateErrorFn,
     options: HashMap<String, String>,
     object_store_backend: ObjectStoreBackend,
+    /// Checks every address a URL-scheme object store connects to; see
+    /// [`builder_with_connect_filter`].
+    connect_filter: Option<delta_kernel_default_engine::storage::ConnectFilter>,
     /// Configuration for multithreaded executor. If Some, use a multi-threaded executor
     /// If None, use the default single-threaded background executor.
     multithreaded_executor_config: Option<MultithreadedExecutorConfig>,
@@ -893,6 +896,7 @@ fn get_engine_builder_impl(
         allocate_fn,
         options: HashMap::default(),
         object_store_backend: ObjectStoreBackend::default(),
+        connect_filter: None,
         multithreaded_executor_config: None,
         io_config: IoConcurrencyConfig::default(),
     });
@@ -1059,6 +1063,66 @@ fn builder_with_rest_object_store_impl(
     Ok(())
 }
 
+/// Decides whether the object store may connect to an address. `address` is an IPv4 or IPv6
+/// address in text form. Returns false to refuse the connection, after writing why as a
+/// NUL-terminated string of at most `reason_capacity` bytes to `reason`.
+pub type CConnectFilter = extern "C" fn(
+    context: NullableCvoid,
+    address: KernelStringSlice,
+    reason: *mut c_char,
+    reason_capacity: usize,
+) -> bool;
+
+/// Make the object store connect only to the addresses that `filter` allows: the addresses that
+/// host names resolve to, and hosts that are IP addresses. Applies to `s3://`, `gs://`, Azure and
+/// `http(s)://` tables, not to the REST object store.
+///
+/// # Safety
+///
+/// Caller must pass a valid engine builder handle, which is consumed. `context` must stay valid
+/// for as long as any engine built from this builder, and `filter` must be safe to call from any
+/// thread concurrently.
+#[cfg(feature = "default-engine-base")]
+#[no_mangle]
+pub unsafe extern "C" fn builder_with_connect_filter(
+    builder: Handle<ExclusiveEngineBuilder>,
+    filter: CConnectFilter,
+    context: NullableCvoid,
+) -> Handle<ExclusiveEngineBuilder> {
+    struct Context(NullableCvoid);
+    // SAFETY: the caller guarantees that `context` may be used from any thread
+    unsafe impl Send for Context {}
+    unsafe impl Sync for Context {}
+    impl std::panic::RefUnwindSafe for Context {}
+    impl Context {
+        // A method rather than a field access, so the closure captures all of `Context`
+        fn get(&self) -> NullableCvoid {
+            self.0
+        }
+    }
+
+    let mut builder = unsafe { builder.into_inner() };
+    let context = Context(context);
+    builder.connect_filter = Some(Arc::new(move |ip: std::net::IpAddr| {
+        let address = ip.to_string();
+        let mut reason = [0 as c_char; 256];
+        let allowed = filter(
+            context.get(),
+            kernel_string_slice!(address),
+            reason.as_mut_ptr(),
+            reason.len(),
+        );
+        if allowed {
+            return None;
+        }
+        // Guard against a callback that did not terminate the string
+        reason[reason.len() - 1] = 0;
+        let reason = unsafe { std::ffi::CStr::from_ptr(reason.as_ptr()) };
+        Some(reason.to_string_lossy().into_owned())
+    }));
+    builder.into()
+}
+
 /// Consume the builder and return a default engine. The builder is consumed regardless of the
 /// result and must not be used or freed after this call.
 ///
@@ -1077,6 +1141,7 @@ pub unsafe extern "C" fn builder_build(
         builder_box.url,
         builder_box.options,
         builder_box.object_store_backend,
+        builder_box.connect_filter,
         builder_box.multithreaded_executor_config,
         builder_box.io_config,
         builder_box.allocate_fn,
@@ -1108,6 +1173,7 @@ fn get_default_default_engine_impl(
         Default::default(),
         ObjectStoreBackend::default(),
         None,
+        None,
         IoConcurrencyConfig::default(),
         allocate_error,
     )
@@ -1137,19 +1203,28 @@ fn get_default_engine_impl(
     url: Url,
     options: HashMap<String, String>,
     object_store_backend: ObjectStoreBackend,
+    connect_filter: Option<delta_kernel_default_engine::storage::ConnectFilter>,
     executor_config: Option<MultithreadedExecutorConfig>,
     io_config: IoConcurrencyConfig,
     allocate_error: AllocateErrorFn,
 ) -> KernelResult<Handle<SharedExternEngine>> {
-    use delta_kernel_default_engine::storage::store_from_url_opts;
+    use delta_kernel_default_engine::storage::store_from_url_opts_with_connect_filter;
 
     let store = match object_store_backend {
-        ObjectStoreBackend::UrlScheme => store_from_url_opts(&url, options)?,
+        ObjectStoreBackend::UrlScheme => {
+            store_from_url_opts_with_connect_filter(&url, options, connect_filter.clone())?
+        }
         ObjectStoreBackend::Rest(rest) => {
             rest_engine::build_rest_object_store(&url, &options, rest.as_ref())?
         }
     };
-    build_engine_from_store(store, executor_config, io_config, allocate_error)
+    build_engine_from_store(
+        store,
+        connect_filter,
+        executor_config,
+        io_config,
+        allocate_error,
+    )
 }
 
 /// Assemble a default engine from a pre-built [`ObjectStore`], applying executor and read-path I/O
@@ -1157,25 +1232,31 @@ fn get_default_engine_impl(
 #[cfg(feature = "default-engine-base")]
 pub(crate) fn build_engine_from_store(
     store: Arc<dyn ObjectStore>,
+    connect_filter: Option<delta_kernel_default_engine::storage::ConnectFilter>,
     executor_config: Option<MultithreadedExecutorConfig>,
     io_config: IoConcurrencyConfig,
     allocate_error: AllocateErrorFn,
 ) -> KernelResult<Handle<SharedExternEngine>> {
     use delta_kernel_default_engine::DefaultEngineBuilder;
 
-    // The builder is generic over the executor type, so apply the shared I/O config via a generic
+    // The builder is generic over the executor type, so apply the shared config via a generic
     // helper to both branches without naming the concrete builder type.
-    fn apply_io_config<E>(
+    fn apply_config<E>(
         builder: DefaultEngineBuilder<E>,
         io_config: &IoConcurrencyConfig,
-    ) -> DefaultEngineBuilder<E> {
+        connect_filter: Option<delta_kernel_default_engine::storage::ConnectFilter>,
+    ) -> KernelResult<DefaultEngineBuilder<E>> {
         let builder = match io_config.buffer_size {
             Some(buffer_size) => builder.with_buffer_size(buffer_size),
             None => builder,
         };
-        match io_config.batch_size {
+        let builder = match io_config.batch_size {
             Some(batch_size) => builder.with_batch_size(batch_size),
             None => builder,
+        };
+        match connect_filter {
+            Some(filter) => builder.with_connect_filter(filter),
+            None => Ok(builder),
         }
     }
 
@@ -1185,9 +1266,9 @@ pub(crate) fn build_engine_from_store(
             config.max_blocking_threads,
         )?;
         let builder = DefaultEngineBuilder::new(store).with_task_executor(Arc::new(executor));
-        Arc::new(apply_io_config(builder, &io_config).build())
+        Arc::new(apply_config(builder, &io_config, connect_filter)?.build())
     } else {
-        let builder = apply_io_config(DefaultEngineBuilder::new(store), &io_config);
+        let builder = apply_config(DefaultEngineBuilder::new(store), &io_config, connect_filter)?;
         Arc::new(builder.build())
     };
 

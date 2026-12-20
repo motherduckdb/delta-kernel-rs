@@ -25,11 +25,13 @@ use futures::future::{self, Either};
 use futures::stream::{BoxStream, StreamExt as _};
 use url::Url;
 
+use self::connect_filter::{ConnectFilter, PresignedClient};
 use self::executor::TaskExecutor;
 use self::filesystem::ObjectStoreStorageHandler;
 use self::json::DefaultJsonHandler;
 use self::parquet::DefaultParquetHandler;
 
+pub mod connect_filter;
 pub mod executor;
 pub mod file_stream;
 pub mod filesystem;
@@ -218,6 +220,8 @@ pub struct DefaultEngineBuilder<E> {
     /// Read-path I/O concurrency config applied to the JSON and Parquet handlers. `None` fields
     /// fall back to the handlers' defaults.
     io_config: ReadIoConfig,
+    /// See [`DefaultEngineBuilder::with_connect_filter`]
+    presigned: PresignedClient,
 }
 
 /// Read-path I/O tuning for [`DefaultEngine`]'s JSON and Parquet handlers.
@@ -243,13 +247,19 @@ impl DefaultEngineBuilder<DefaultTaskExecutor> {
             object_store,
             task_executor: DefaultTaskExecutor,
             io_config: ReadIoConfig::default(),
+            presigned: PresignedClient::default(),
         }
     }
 
     /// Build the [`DefaultEngine`] instance.
     pub fn build(self) -> DefaultEngine<executor::tokio::TokioBackgroundExecutor> {
         let task_executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
-        DefaultEngine::new_with_opts(self.object_store, task_executor, self.io_config)
+        DefaultEngine::new_with_opts(
+            self.object_store,
+            task_executor,
+            self.io_config,
+            self.presigned,
+        )
     }
 }
 
@@ -265,7 +275,16 @@ impl<E> DefaultEngineBuilder<E> {
             object_store: self.object_store,
             task_executor,
             io_config: self.io_config,
+            presigned: self.presigned,
         }
+    }
+
+    /// Make the engine's reads of files given as presigned URLs, which bypass the object store,
+    /// connect only to the addresses `connect_filter` allows. The object store needs the same
+    /// filter, see [`storage::store_from_url_opts_with_connect_filter`].
+    pub fn with_connect_filter(mut self, connect_filter: ConnectFilter) -> KernelResult<Self> {
+        self.presigned = PresignedClient::new(Some(connect_filter))?;
+        Ok(self)
     }
 
     /// Set the maximum number of files read concurrently by the JSON and Parquet handlers in their
@@ -293,7 +312,12 @@ impl<E> DefaultEngineBuilder<E> {
 impl<E: TaskExecutor> DefaultEngineBuilder<Arc<E>> {
     /// Build the [`DefaultEngine`] instance.
     pub fn build(self) -> DefaultEngine<E> {
-        DefaultEngine::new_with_opts(self.object_store, self.task_executor, self.io_config)
+        DefaultEngine::new_with_opts(
+            self.object_store,
+            self.task_executor,
+            self.io_config,
+            self.presigned,
+        )
     }
 }
 
@@ -313,11 +337,12 @@ impl<E: TaskExecutor> DefaultEngine<E> {
         object_store: Arc<DynObjectStore>,
         task_executor: Arc<E>,
         io_config: ReadIoConfig,
+        presigned: PresignedClient,
     ) -> Self {
-        let raw_storage: Arc<dyn StorageHandler> = Arc::new(ObjectStoreStorageHandler::new(
-            object_store.clone(),
-            task_executor.clone(),
-        ));
+        let raw_storage: Arc<dyn StorageHandler> = Arc::new(
+            ObjectStoreStorageHandler::new(object_store.clone(), task_executor.clone())
+                .with_presigned_client(presigned.clone()),
+        );
 
         let buffer_size = io_config.buffer_size.unwrap_or(DEFAULT_READ_BUFFER_SIZE);
         let batch_size = io_config.batch_size.unwrap_or(DEFAULT_READ_BATCH_SIZE);
@@ -326,7 +351,8 @@ impl<E: TaskExecutor> DefaultEngine<E> {
             .with_batch_size(batch_size);
         let parquet = DefaultParquetHandler::new(object_store.clone(), task_executor.clone())
             .with_buffer_size(buffer_size)
-            .with_batch_size(batch_size);
+            .with_batch_size(batch_size)
+            .with_presigned_client(presigned);
         let raw_json: Arc<dyn JsonHandler> = Arc::new(json);
         let raw_parquet = Arc::new(parquet);
         Self {

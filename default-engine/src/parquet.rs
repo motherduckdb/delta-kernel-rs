@@ -42,6 +42,7 @@ use uuid::Uuid;
 use crate::executor::TaskExecutor;
 use crate::file_stream::{FileOpenFuture, FileOpener, FileStream};
 use crate::stats::collect_stats;
+use crate::connect_filter::PresignedClient;
 use crate::UrlExt;
 
 #[derive(Debug)]
@@ -53,6 +54,7 @@ pub struct DefaultParquetHandler<E: TaskExecutor> {
     buffer_size: NonZero<usize>,
     /// The maximum number of rows per RecordBatch yielded by the read stream.
     batch_size: NonZero<usize>,
+    presigned: PresignedClient,
 }
 
 /// Metadata of a data file (typically a parquet file).
@@ -156,7 +158,13 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
             task_executor,
             buffer_size: super::DEFAULT_READ_BUFFER_SIZE,
             batch_size: super::DEFAULT_READ_BATCH_SIZE,
+            presigned: PresignedClient::default(),
         }
+    }
+
+    pub(crate) fn with_presigned_client(mut self, presigned: PresignedClient) -> Self {
+        self.presigned = presigned;
+        self
     }
 
     /// Set the maximum number of files to read concurrently in [Self::read_parquet_files()].
@@ -275,6 +283,7 @@ async fn read_parquet_files_impl(
     predicate: Option<PredicateRef>,
     buffer_size: usize,
     batch_size: usize,
+    presigned: PresignedClient,
 ) -> KernelResult<BoxStream<'static, KernelResult<Box<dyn EngineData>>>> {
     if files.is_empty() {
         return Ok(Box::pin(stream::empty()));
@@ -295,6 +304,7 @@ async fn read_parquet_files_impl(
             batch_size,
             physical_schema.clone(),
             predicate,
+            presigned,
         ));
         let stream = FileStream::new(files, arrow_schema, file_opener)?.map_ok(
             |record_batch| -> Box<dyn EngineData> { Box::new(ArrowEngineData::new(record_batch)) },
@@ -344,6 +354,7 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
             predicate,
             self.buffer_size.get(),
             self.batch_size.get(),
+            self.presigned.clone(),
         );
         super::stream_future_to_cancellable_iter(
             self.task_executor.clone(),
@@ -418,11 +429,11 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
         let store = self.store.clone();
         let location = file.location.clone();
         let file_size = file.size;
+        let presigned = self.presigned.clone();
 
         let footer_future = async move {
             let metadata = if location.is_presigned() {
-                let client = reqwest::Client::new();
-                let response = client.get(location.as_str()).send().await.map_err(|e| {
+                let response = presigned.get(&location).await.map_err(|e| {
                     KernelError::generic(format!("Failed to fetch presigned URL: {e}"))
                 })?;
                 let bytes = response.bytes().await.map_err(|e| {
@@ -524,7 +535,7 @@ struct PresignedUrlOpener {
     predicate: Option<PredicateRef>,
     limit: Option<usize>,
     table_schema: SchemaRef,
-    client: reqwest::Client,
+    presigned: PresignedClient,
 }
 
 impl PresignedUrlOpener {
@@ -532,13 +543,14 @@ impl PresignedUrlOpener {
         batch_size: usize,
         schema: SchemaRef,
         predicate: Option<PredicateRef>,
+        presigned: PresignedClient,
     ) -> Self {
         Self {
             batch_size,
             table_schema: schema,
             predicate,
             limit: None,
-            client: reqwest::Client::new(),
+            presigned,
         }
     }
 }
@@ -553,12 +565,12 @@ impl FileOpener for PresignedUrlOpener {
         let table_schema = self.table_schema.clone();
         let predicate = self.predicate.clone();
         let limit = self.limit;
-        let client = self.client.clone(); // uses Arc internally according to reqwest docs
+        let presigned = self.presigned.clone();
         let file_location = file_meta.location.to_string();
 
         Ok(Box::pin(async move {
             // fetch the file from the interweb
-            let reader = client.get(&file_location).send().await?.bytes().await?;
+            let reader = presigned.get(&file_meta.location).await?.bytes().await?;
             let metadata = ArrowReaderMetadata::load(&reader, reader_options())?;
             let (requested_ordering, mask) = parquet_read_plan(&table_schema, &metadata)?;
 

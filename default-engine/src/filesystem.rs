@@ -12,6 +12,7 @@ use itertools::Itertools;
 use url::Url;
 
 use crate::executor::TaskExecutor;
+use crate::connect_filter::PresignedClient;
 use crate::UrlExt;
 
 #[derive(Debug)]
@@ -19,6 +20,7 @@ pub struct ObjectStoreStorageHandler<E: TaskExecutor> {
     inner: Arc<DynObjectStore>,
     task_executor: Arc<E>,
     readahead: usize,
+    presigned: PresignedClient,
 }
 
 impl<E: TaskExecutor> ObjectStoreStorageHandler<E> {
@@ -27,7 +29,13 @@ impl<E: TaskExecutor> ObjectStoreStorageHandler<E> {
             inner: store,
             task_executor,
             readahead: 10,
+            presigned: PresignedClient::default(),
         }
+    }
+
+    pub(crate) fn with_presigned_client(mut self, presigned: PresignedClient) -> Self {
+        self.presigned = presigned;
+        self
     }
 
     /// Set the maximum number of files to read in parallel.
@@ -99,9 +107,11 @@ async fn read_files_impl(
     store: Arc<DynObjectStore>,
     files: Vec<FileSlice>,
     readahead: usize,
+    presigned: PresignedClient,
 ) -> KernelResult<BoxStream<'static, KernelResult<Bytes>>> {
     let files = stream::iter(files).map(move |(url, range)| {
         let store = store.clone();
+        let presigned = presigned.clone();
         async move {
             // File URLs need OS path conversion. Other schemes need object-store URL decoding so
             // already escaped path segments do not get escaped again.
@@ -117,7 +127,7 @@ async fn read_files_impl(
             };
             if url.is_presigned() {
                 // have to annotate type here or rustc can't figure it out
-                Ok::<bytes::Bytes, KernelError>(reqwest::get(url).await?.bytes().await?)
+                Ok::<bytes::Bytes, KernelError>(presigned.get(&url).await?.bytes().await?)
             } else if let Some(rng) = range {
                 Ok(store.get_range(&path, rng).await?)
             } else {
@@ -227,7 +237,12 @@ impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
         files: Vec<FileSlice>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<KernelResultIteratorStatic<Bytes>> {
-        let future = read_files_impl(self.inner.clone(), files, self.readahead);
+        let future = read_files_impl(
+            self.inner.clone(),
+            files,
+            self.readahead,
+            self.presigned.clone(),
+        );
         let iter = super::stream_future_to_cancellable_iter(
             self.task_executor.clone(),
             future,

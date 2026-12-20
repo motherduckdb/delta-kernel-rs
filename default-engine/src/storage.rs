@@ -2,9 +2,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use delta_kernel::object_store::path::Path;
-use delta_kernel::object_store::{self, Error, ObjectStore};
+use delta_kernel::object_store::{self, Error, ObjectStore, ObjectStoreScheme};
 use delta_kernel::KernelError as DeltaError;
 use url::Url;
+
+pub use crate::connect_filter::ConnectFilter;
+use crate::connect_filter::FilteringConnector;
 
 /// Alias for convenience
 type ClosureReturn = Result<(Box<dyn ObjectStore>, Path), Error>;
@@ -89,6 +92,30 @@ where
     K: AsRef<str>,
     V: Into<String>,
 {
+    store_from_url_opts_with_connect_filter(url, options, None)
+}
+
+/// Like [`store_from_url_opts`], but every connection of a network store built from `url` goes
+/// through `connect_filter`, see [`FilteringConnector`]. Stores from [`insert_url_handler`] are
+/// built by their handler and are not filtered.
+pub fn store_from_url_opts_with_connect_filter<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_filter: Option<ConnectFilter>,
+) -> delta_kernel::KernelResult<Arc<dyn ObjectStore>>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    if let Some(filter) = connect_filter {
+        let registered = URL_REGISTRY
+            .read()
+            .is_ok_and(|handlers| handlers.contains_key(url.scheme()));
+        if !registered {
+            return filtered_store(url, options, FilteringConnector::new(filter));
+        }
+    }
     // First attempt to use any schemes registered via insert_url_handler,
     // falling back to the default behavior of delta_kernel::object_store::parse_url_opts
     let (store, _path) = if let Ok(handlers) = URL_REGISTRY.read() {
@@ -106,6 +133,47 @@ where
     };
 
     Ok(Arc::new(store))
+}
+
+fn filtered_store<I, K, V>(
+    url: &Url,
+    options: I,
+    connector: FilteringConnector,
+) -> delta_kernel::KernelResult<Arc<dyn ObjectStore>>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    // Mirrors object_store::parse_url_opts, which has no way to pass a connector
+    macro_rules! build {
+        ($builder:ty, $url:expr) => {{
+            let builder = options.into_iter().fold(
+                <$builder>::new()
+                    .with_url($url.to_string())
+                    .with_http_connector(connector),
+                |builder, (key, value)| match key.as_ref().to_ascii_lowercase().parse() {
+                    Ok(k) => builder.with_config(k, value),
+                    Err(_) => builder,
+                },
+            );
+            Arc::new(builder.build()?) as Arc<dyn ObjectStore>
+        }};
+    }
+    let (scheme, _path) = ObjectStoreScheme::parse(url).map_err(Error::from)?;
+    Ok(match scheme {
+        ObjectStoreScheme::AmazonS3 => build!(object_store::aws::AmazonS3Builder, url),
+        ObjectStoreScheme::GoogleCloudStorage => {
+            build!(object_store::gcp::GoogleCloudStorageBuilder, url)
+        }
+        ObjectStoreScheme::MicrosoftAzure => {
+            build!(object_store::azure::MicrosoftAzureBuilder, url)
+        }
+        ObjectStoreScheme::Http => {
+            build!(object_store::http::HttpBuilder, &url[..url::Position::BeforePath])
+        }
+        _ => Arc::new(object_store::parse_url_opts(url, options)?.0),
+    })
 }
 
 #[cfg(test)]
