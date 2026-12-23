@@ -827,6 +827,7 @@ pub struct FfiEngineBuilder {
     allocate_fn: AllocateErrorFn,
     options: HashMap<String, String>,
     object_store_backend: ObjectStoreBackend,
+    connect_filter: Option<delta_kernel_default_engine::connect_filter::ConnectFilter>,
     /// Configuration for multithreaded executor. If Some, use a multi-threaded executor
     /// If None, use the default single-threaded background executor.
     multithreaded_executor_config: Option<MultithreadedExecutorConfig>,
@@ -893,6 +894,7 @@ fn get_engine_builder_impl(
         allocate_fn,
         options: HashMap::default(),
         object_store_backend: ObjectStoreBackend::default(),
+        connect_filter: None,
         multithreaded_executor_config: None,
         io_config: IoConcurrencyConfig::default(),
     });
@@ -1059,6 +1061,65 @@ fn builder_with_rest_object_store_impl(
     Ok(())
 }
 
+#[cfg(feature = "default-engine-base")]
+struct CConnectFilter {
+    filter: extern "C" fn(context: NullableCvoid, address: *const u8) -> bool,
+    free_context: extern "C" fn(context: NullableCvoid),
+    context: NullableCvoid,
+}
+
+// SAFETY: the caller of `builder_with_connect_filter` guarantees that any thread may use these
+#[cfg(feature = "default-engine-base")]
+unsafe impl Send for CConnectFilter {}
+#[cfg(feature = "default-engine-base")]
+unsafe impl Sync for CConnectFilter {}
+
+#[cfg(feature = "default-engine-base")]
+impl CConnectFilter {
+    fn allows(&self, ip: std::net::IpAddr) -> bool {
+        let address = match ip {
+            std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+            std::net::IpAddr::V6(ip) => ip,
+        };
+        (self.filter)(self.context, address.octets().as_ptr())
+    }
+}
+
+#[cfg(feature = "default-engine-base")]
+impl Drop for CConnectFilter {
+    fn drop(&mut self) {
+        (self.free_context)(self.context)
+    }
+}
+
+/// Make the engine connect only to the addresses for which `filter` returns true. `address` is 16
+/// bytes: an IPv6 address, or an IPv4-mapped one. Does not apply to the REST object store.
+///
+/// # Safety
+///
+/// Caller must pass a valid engine builder handle, which is consumed. `filter` and `free_context`
+/// are called from any thread and must not unwind. `context` must stay valid until `free_context`
+/// is called, which happens once, when nothing uses the filter anymore.
+#[cfg(feature = "default-engine-base")]
+#[no_mangle]
+pub unsafe extern "C" fn builder_with_connect_filter(
+    builder: Handle<ExclusiveEngineBuilder>,
+    filter: extern "C" fn(context: NullableCvoid, address: *const u8) -> bool,
+    context: NullableCvoid,
+    free_context: extern "C" fn(context: NullableCvoid),
+) -> Handle<ExclusiveEngineBuilder> {
+    let mut builder = unsafe { builder.into_inner() };
+    let filter = CConnectFilter {
+        filter,
+        free_context,
+        context,
+    };
+    builder.connect_filter = Some(delta_kernel_default_engine::connect_filter::ConnectFilter(
+        Arc::new(move |ip| filter.allows(ip)),
+    ));
+    builder.into()
+}
+
 /// Consume the builder and return a default engine. The builder is consumed regardless of the
 /// result and must not be used or freed after this call.
 ///
@@ -1077,6 +1138,7 @@ pub unsafe extern "C" fn builder_build(
         builder_box.url,
         builder_box.options,
         builder_box.object_store_backend,
+        builder_box.connect_filter,
         builder_box.multithreaded_executor_config,
         builder_box.io_config,
         builder_box.allocate_fn,
@@ -1108,6 +1170,7 @@ fn get_default_default_engine_impl(
         Default::default(),
         ObjectStoreBackend::default(),
         None,
+        None,
         IoConcurrencyConfig::default(),
         allocate_error,
     )
@@ -1137,6 +1200,7 @@ fn get_default_engine_impl(
     url: Url,
     options: HashMap<String, String>,
     object_store_backend: ObjectStoreBackend,
+    connect_filter: Option<delta_kernel_default_engine::connect_filter::ConnectFilter>,
     executor_config: Option<MultithreadedExecutorConfig>,
     io_config: IoConcurrencyConfig,
     allocate_error: AllocateErrorFn,
@@ -1144,7 +1208,12 @@ fn get_default_engine_impl(
     use delta_kernel_default_engine::storage::store_from_url_opts;
 
     let store = match object_store_backend {
-        ObjectStoreBackend::UrlScheme => store_from_url_opts(&url, options)?,
+        ObjectStoreBackend::UrlScheme => match connect_filter {
+            Some(filter) => {
+                delta_kernel_default_engine::connect_filter::filtered_store(&url, options, filter)?
+            }
+            None => store_from_url_opts(&url, options)?,
+        },
         ObjectStoreBackend::Rest(rest) => {
             rest_engine::build_rest_object_store(&url, &options, rest.as_ref())?
         }
