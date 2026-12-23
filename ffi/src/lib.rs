@@ -947,6 +947,31 @@ fn builder_with_option_impl(
     Ok(())
 }
 
+/// Keep the engine from connecting to the blocked networks, except where they overlap with the
+/// allowed ones. Both are comma-separated CIDRs or single addresses. Does not apply to the REST object
+/// store.
+///
+/// # Safety
+///
+/// Same as [`builder_with_option`].
+#[cfg(feature = "default-engine-base")]
+#[no_mangle]
+pub unsafe extern "C" fn builder_with_address_filter(
+    builder: Handle<ExclusiveEngineBuilder>,
+    blocked: KernelStringSlice,
+    allowed: KernelStringSlice,
+) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
+    use delta_kernel_default_engine::address_filter::{ALLOWED_NETWORKS, BLOCKED_NETWORKS};
+    let mut builder = unsafe { builder.into_inner() };
+    let allocate_fn = builder.allocate_fn;
+    builder_with_option_impl(&mut builder, kernel_string_slice!(BLOCKED_NETWORKS), blocked)
+        .and_then(|_| {
+            builder_with_option_impl(&mut builder, kernel_string_slice!(ALLOWED_NETWORKS), allowed)
+        })
+        .map(|_| builder.into())
+        .into_extern_result(&allocate_fn)
+}
+
 /// Configure the builder to use a multi-threaded executor instead of the default
 /// single-threaded background executor.
 ///

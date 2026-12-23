@@ -6,6 +6,8 @@ use delta_kernel::object_store::{self, Error, ObjectStore};
 use delta_kernel::KernelError as DeltaError;
 use url::Url;
 
+use crate::address_filter::{filtered_store, BLOCKED_NETWORKS};
+
 /// Alias for convenience
 type ClosureReturn = Result<(Box<dyn ObjectStore>, Path), Error>;
 /// This type alias makes it easier to reference the handler closure(s)
@@ -89,14 +91,18 @@ where
     K: AsRef<str>,
     V: Into<String>,
 {
+    let options: HashMap<String, String> = options
+        .into_iter()
+        .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+        .collect();
+    if options.contains_key(BLOCKED_NETWORKS) {
+        return filtered_store(url, options);
+    }
+
     // First attempt to use any schemes registered via insert_url_handler,
     // falling back to the default behavior of delta_kernel::object_store::parse_url_opts
     let (store, _path) = if let Ok(handlers) = URL_REGISTRY.read() {
         if let Some(handler) = handlers.get(url.scheme()) {
-            let options = options
-                .into_iter()
-                .map(|(k, v)| (k.as_ref().to_string(), v.into()))
-                .collect();
             handler(url, options)?
         } else {
             object_store::parse_url_opts(url, options)?
