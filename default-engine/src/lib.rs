@@ -439,25 +439,10 @@ trait UrlExt {
 
 impl UrlExt for Url {
     fn is_presigned(&self) -> bool {
-        // We search a URL query string for these keys to see if we should consider it a presigned
-        // URL:
-        // - AWS: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
-        // - Cloudflare R2: https://developers.cloudflare.com/r2/api/s3/presigned-urls/
-        // - Azure Blob (SAS): https://learn.microsoft.com/en-us/rest/api/storageservices/create-user-delegation-sas#version-2020-12-06-and-later
-        // - Google Cloud Storage: https://cloud.google.com/storage/docs/authentication/signatures
-        // - Alibaba Cloud OSS: https://www.alibabacloud.com/help/en/oss/user-guide/upload-files-using-presigned-urls
-        // - Databricks presigned URLs
-        const PRESIGNED_KEYS: &[&str] = &[
-            "X-Amz-Signature",
-            "sp",
-            "X-Goog-Credential",
-            "X-OSS-Credential",
-            "X-Databricks-Signature",
-        ];
-        matches!(self.scheme(), "http" | "https")
-            && self
-                .query_pairs()
-                .any(|(k, _)| PRESIGNED_KEYS.iter().any(|p| k.eq_ignore_ascii_case(p)))
+        // A table can contain presigned URLs, for example as the path of a deletion vector. Requesting
+        // them would let the table choose which server this host connects to, so they are looked up in
+        // the table's store like any other path.
+        false
     }
 }
 
@@ -525,36 +510,6 @@ mod tests {
             .with_batch_size(NonZero::new(8).unwrap())
             .build();
         test_arrow_engine(&engine, &url);
-    }
-
-    #[test]
-    fn test_pre_signed_url() {
-        let url = Url::parse("https://example.com?X-Amz-Signature=foo").unwrap();
-        assert!(url.is_presigned());
-
-        let url = Url::parse("https://example.com?sp=foo").unwrap();
-        assert!(url.is_presigned());
-
-        let url = Url::parse("https://example.com?X-Goog-Credential=foo").unwrap();
-        assert!(url.is_presigned());
-
-        let url = Url::parse("https://example.com?X-OSS-Credential=foo").unwrap();
-        assert!(url.is_presigned());
-
-        let url =
-            Url::parse("https://example.com?X-Databricks-TTL=3599545&X-Databricks-Signature=bar")
-                .unwrap();
-        assert!(url.is_presigned());
-
-        // assert that query keys are case insensitive
-        let url = Url::parse("https://example.com?x-gooG-credenTIAL=foo").unwrap();
-        assert!(url.is_presigned());
-
-        let url = Url::parse("https://example.com?x-oss-CREDENTIAL=foo").unwrap();
-        assert!(url.is_presigned());
-
-        let url = Url::parse("https://example.com").unwrap();
-        assert!(!url.is_presigned());
     }
 
     // `block_on_or_cancelled` must return `None` (cancel won the race) when the future never
